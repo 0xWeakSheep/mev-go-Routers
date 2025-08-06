@@ -3,77 +3,64 @@ package main
 import (
 	"fmt"
 	"math/big"
-	"strings"
 )
 
 func main() {
-	fmt.Println("MEV-Go 简化交换实现 - 头寸配置演示")
-	fmt.Println("====================================")
+	fmt.Println("MEV-Go Swap 示例")
+	fmt.Println("==================")
 
-	// 演示不同的流动性配置
-	demonstrateConfigurations()
-}
+	// 创建池实例
+	pool := NewPool()
 
-func demonstrateConfigurations() {
-	// 1. 默认配置
-	fmt.Println("1. 默认配置")
-	ApplyConfig(GetDefaultConfig())
-	showPoolInfo()
-	performSwap("默认配置")
-
-	fmt.Println("\n" + strings.Repeat("=", 50) + "\n")
-
-	// 2. 集中流动性配置
-	fmt.Println("2. 集中流动性配置")
-	SetupConcentratedLiquidity()
-	showPoolInfo()
-	performSwap("集中流动性配置")
-
-	fmt.Println("\n" + strings.Repeat("=", 50) + "\n")
-
-	// 3. 均匀分布配置
-	fmt.Println("3. 均匀分布配置")
-	SetupUniformLiquidity()
-	showPoolInfo()
-	performSwap("均匀分布配置")
-
-	fmt.Println("\n" + strings.Repeat("=", 50) + "\n")
-
-	// 4. 单边流动性配置
-	fmt.Println("4. 单边流动性配置")
-	SetupSingleSidedLiquidity()
-	showPoolInfo()
-	performSwap("单边流动性配置")
-}
-
-func showPoolInfo() {
-	poolState := GetPoolState()
-	fmt.Printf("池状态: 价格=%s, Tick=%d, 流动性=%s\n",
-		poolState.SqrtPriceX96.String(), poolState.Tick, poolState.Liquidity.String())
-
-	fmt.Println("Tick设置:")
-	tickPositions := []int{-300, -240, -180, -120, -60, 0, 60, 120, 180, 240, 300}
-	for _, tick := range tickPositions {
-		tickState := GetTickState(tick)
-		if tickState != nil {
-			fmt.Printf("  Tick %d: 流动性净额=%s\n", tick, tickState.LiquidityNet.String())
-		}
+	// 设置一些流动性tick
+	pool.Ticks[100] = &TickState{
+		LiquidityNet: big.NewInt(1000),
+		Initialized:  true,
 	}
+	pool.Ticks[-200] = &TickState{
+		LiquidityNet: big.NewInt(500),
+		Initialized:  true,
+	}
+
+	// 显示初始状态
+	fmt.Printf("初始状态:\n")
+	fmt.Printf("当前tick: %d\n", pool.State.Tick)
+	fmt.Printf("当前价格: %s\n", getActualPriceRatio(pool.State.SqrtPriceX96))
+	fmt.Printf("当前流动性: %s\n", pool.State.Liquidity.String())
+	fmt.Printf("当前tick区间流动性: %s\n", pool.State.Liquidity.String())
+
+	// 执行swap：Token1 -> Token0
+	fmt.Printf("\n=== 执行swap: Token1 -> Token0 ===\n")
+	recipient := "0x1234567890123456789012345678901234567890"
+	zeroForOne := false                                // Token1 -> Token0 (价格上升)
+	amountSpecified := big.NewInt(10000)               // 指定交换10000个token1
+	sqrtPriceLimitX96 := pool.GetSqrtRatioAtTick(150) // 价格限制到tick 200
+	data := []byte{}
+
+	fmt.Printf("交换方向: Token1 -> Token0 (价格上升)\n")
+	fmt.Printf("指定数量: %s\n", amountSpecified.String())
+	fmt.Printf("价格限制: tick 200\n")
+
+	// 执行swap
+	amount0, amount1 := pool.Swap(recipient, zeroForOne, amountSpecified, sqrtPriceLimitX96, data)
+
+	fmt.Printf("swap结果:\n")
+	fmt.Printf("Amount0 (获得): %s\n", amount0.String())
+	fmt.Printf("Amount1 (支付): %s\n", amount1.String())
+
+	// 显示交易后的状态
+	fmt.Printf("\n交易后状态:\n")
+	fmt.Printf("当前tick: %d\n", pool.State.Tick)
+	fmt.Printf("当前价格: %s\n", getActualPriceRatio(pool.State.SqrtPriceX96))
+	fmt.Printf("当前流动性: %s\n", pool.State.Liquidity.String())
+	fmt.Printf("当前tick区间流动性: %s\n", pool.State.Liquidity.String())
 }
 
-func performSwap(configName string) {
-	recipient := "0x1234567890123456789012345678901234567890"
-	zeroForOne := true
-	amountSpecified := big.NewInt(500000) // 50万wei
-	sqrtPriceLimitX96 := newBigIntFromString("70000000000000000000000000000")
-	data := []byte("swap_data")
-
-	initialState := GetPoolState()
-	amount0, amount1 := Swap(recipient, zeroForOne, amountSpecified, sqrtPriceLimitX96, data)
-	finalState := GetPoolState()
-
-	fmt.Printf("交换结果 (%s):\n", configName)
-	fmt.Printf("  数量0: %s, 数量1: %s\n", amount0.String(), amount1.String())
-	fmt.Printf("  Tick变化: %d -> %d\n", initialState.Tick, finalState.Tick)
-	fmt.Printf("  流动性变化: %s -> %s\n", initialState.Liquidity.String(), finalState.Liquidity.String())
+// 获取实际价格比率
+func getActualPriceRatio(sqrtPriceX96 *big.Int) string {
+	q96 := new(big.Float).SetInt(new(big.Int).Lsh(big.NewInt(1), 96))
+	priceFloat := new(big.Float).SetInt(sqrtPriceX96)
+	sqrtPrice := new(big.Float).Quo(priceFloat, q96)
+	actualPrice := new(big.Float).Mul(sqrtPrice, sqrtPrice)
+	return actualPrice.Text('f', 6)
 }

@@ -7,13 +7,13 @@ import (
 
 // 交换状态
 type SwapState struct {
-	AmountSpecifiedRemaining *big.Int
-	AmountCalculated         *big.Int
-	SqrtPriceX96             *big.Int
-	Tick                     int
-	FeeGrowth0               *big.Int
-	FeeGrowth1               *big.Int
-	Liquidity                *big.Int
+	AmountSpecifiedRemaining *big.Int // 剩余指定交换数量（用户想要交换但还未完成的代币数量）
+	AmountCalculated         *big.Int // 已计算出的交换数量（实际已经交换的代币数量）
+	SqrtPriceX96             *big.Int // 当前价格的平方根，使用X96格式表示（价格精度为2^96）
+	Tick                     int      // 当前价格对应的tick索引（价格区间的离散化表示）
+	FeeGrowth0               *big.Int // 代币0的累计手续费增长率（用于计算流动性提供者的手续费）
+	FeeGrowth1               *big.Int // 代币1的累计手续费增长率（用于计算流动性提供者的手续费）
+	Liquidity                *big.Int // 当前价格区间的流动性数量（可用于交换的代币总量）
 }
 
 // 交换步骤
@@ -28,9 +28,9 @@ type SwapStep struct {
 }
 
 // 执行交换
-func Swap(recipient string, zeroForOne bool, amountSpecified *big.Int, sqrtPriceLimitX96 *big.Int, data []byte) (*big.Int, *big.Int) {
+func (p *Pool) Swap(recipient string, zeroForOne bool, amountSpecified *big.Int, sqrtPriceLimitX96 *big.Int, data []byte) (*big.Int, *big.Int) {
 	// 获取当前池状态
-	poolState := GetPoolState()
+	poolState := p.State
 
 	// 初始化交换状态
 	state := SwapState{
@@ -47,7 +47,7 @@ func Swap(recipient string, zeroForOne bool, amountSpecified *big.Int, sqrtPrice
 
 	// 主交换循环
 	for state.AmountSpecifiedRemaining.Cmp(big.NewInt(0)) != 0 && state.SqrtPriceX96.Cmp(sqrtPriceLimitX96) != 0 {
-		step := computeSwapStep(&state, zeroForOne, sqrtPriceLimitX96)
+		step := p.computeSwapStep(&state, zeroForOne, sqrtPriceLimitX96)
 
 		// 更新状态
 		if exactInput {
@@ -74,7 +74,7 @@ func Swap(recipient string, zeroForOne bool, amountSpecified *big.Int, sqrtPrice
 		if state.SqrtPriceX96.Cmp(step.SqrtPriceNextX96) == 0 {
 			if step.Initialized {
 				// 跨tick处理
-				liquidityNet := CrossTick(step.TickNext)
+				liquidityNet := p.CrossTick(step.TickNext)
 				if zeroForOne {
 					liquidityNet = new(big.Int).Neg(liquidityNet)
 				}
@@ -86,7 +86,7 @@ func Swap(recipient string, zeroForOne bool, amountSpecified *big.Int, sqrtPrice
 				state.Tick = step.TickNext
 			}
 		} else if state.SqrtPriceX96.Cmp(step.SqrtPriceStartX96) != 0 {
-			state.Tick = getTickAtSqrtRatio(state.SqrtPriceX96)
+			state.Tick = p.getTickAtSqrtRatio(state.SqrtPriceX96)
 		}
 	}
 
@@ -97,8 +97,98 @@ func Swap(recipient string, zeroForOne bool, amountSpecified *big.Int, sqrtPrice
 		Liquidity:    state.Liquidity,
 		FeeGrowth0:   state.FeeGrowth0,
 		FeeGrowth1:   state.FeeGrowth1,
+		Fee:          poolState.Fee,
 	}
-	SetPoolState(newPoolState)
+	p.State = newPoolState
+
+	// 计算最终数量
+	var amount0, amount1 *big.Int
+	if zeroForOne == exactInput {
+		amount0 = new(big.Int).Sub(amountSpecified, state.AmountSpecifiedRemaining)
+		amount1 = state.AmountCalculated
+	} else {
+		amount0 = state.AmountCalculated
+		amount1 = new(big.Int).Sub(amountSpecified, state.AmountSpecifiedRemaining)
+	}
+
+	return amount0, amount1
+}
+
+// 执行交换直到指定tick
+func (p *Pool) SwapUntilTick(recipient string, zeroForOne bool, amountSpecified *big.Int, sqrtPriceLimitX96 *big.Int, targetTick int, data []byte) (*big.Int, *big.Int) {
+	// 获取当前池状态
+	poolState := p.State
+
+	// 初始化交换状态
+	state := SwapState{
+		AmountSpecifiedRemaining: new(big.Int).Set(amountSpecified),
+		AmountCalculated:         big.NewInt(0),
+		SqrtPriceX96:             new(big.Int).Set(poolState.SqrtPriceX96),
+		Tick:                     poolState.Tick,
+		FeeGrowth0:               new(big.Int).Set(poolState.FeeGrowth0),
+		FeeGrowth1:               new(big.Int).Set(poolState.FeeGrowth1),
+		Liquidity:                new(big.Int).Set(poolState.Liquidity),
+	}
+
+	exactInput := amountSpecified.Cmp(big.NewInt(0)) > 0
+
+	// 主交换循环
+	for state.AmountSpecifiedRemaining.Cmp(big.NewInt(0)) != 0 && state.SqrtPriceX96.Cmp(sqrtPriceLimitX96) != 0 {
+		step := p.computeSwapStep(&state, zeroForOne, sqrtPriceLimitX96)
+
+		// 更新状态
+		if exactInput {
+			totalAmount := new(big.Int).Add(step.AmountIn, step.FeeAmount)
+			state.AmountSpecifiedRemaining.Sub(state.AmountSpecifiedRemaining, totalAmount)
+			state.AmountCalculated.Sub(state.AmountCalculated, step.AmountOut)
+		} else {
+			state.AmountSpecifiedRemaining.Add(state.AmountSpecifiedRemaining, step.AmountOut)
+			totalAmount := new(big.Int).Add(step.AmountIn, step.FeeAmount)
+			state.AmountCalculated.Add(state.AmountCalculated, totalAmount)
+		}
+
+		// 更新费用增长
+		if state.Liquidity.Cmp(big.NewInt(0)) > 0 {
+			feeGrowthDelta := calculateFeeGrowthDelta(step.FeeAmount, state.Liquidity)
+			if zeroForOne {
+				state.FeeGrowth0.Add(state.FeeGrowth0, feeGrowthDelta)
+			} else {
+				state.FeeGrowth1.Add(state.FeeGrowth1, feeGrowthDelta)
+			}
+		}
+
+		// 处理tick跨越
+		if state.SqrtPriceX96.Cmp(step.SqrtPriceNextX96) == 0 {
+			if step.Initialized {
+				// 跨tick处理
+				liquidityNet := p.CrossTick(step.TickNext)
+				if zeroForOne {
+					liquidityNet = new(big.Int).Neg(liquidityNet)
+				}
+				state.Liquidity = addDelta(state.Liquidity, liquidityNet)
+			}
+			if zeroForOne {
+				state.Tick = step.TickNext - 1
+			} else {
+				state.Tick = step.TickNext
+			}
+		} else if state.SqrtPriceX96.Cmp(step.SqrtPriceStartX96) != 0 {
+			state.Tick = p.getTickAtSqrtRatio(state.SqrtPriceX96)
+		}
+
+		// 检查是否达到目标tick
+		if zeroForOne {
+			// 如果是zeroForOne，检查是否已经达到或超过目标tick
+			if state.Tick <= targetTick {
+				break
+			}
+		} else {
+			// 如果是!zeroForOne，检查是否已经达到或超过目标tick
+			if state.Tick >= targetTick {
+				break
+			}
+		}
+	}
 
 	// 计算最终数量
 	var amount0, amount1 *big.Int
@@ -114,16 +204,16 @@ func Swap(recipient string, zeroForOne bool, amountSpecified *big.Int, sqrtPrice
 }
 
 // 计算交换步骤
-func computeSwapStep(state *SwapState, zeroForOne bool, sqrtPriceLimitX96 *big.Int) *SwapStep {
+func (p *Pool) computeSwapStep(state *SwapState, zeroForOne bool, sqrtPriceLimitX96 *big.Int) *SwapStep {
 	step := &SwapStep{
 		SqrtPriceStartX96: new(big.Int).Set(state.SqrtPriceX96),
 	}
 
 	// 获取下一个tick
-	step.TickNext, step.Initialized = GetNextInitializedTick(state.Tick, zeroForOne)
+	step.TickNext, step.Initialized = p.GetNextInitializedTick(state.Tick, zeroForOne)
 
 	// 获取下一个tick的价格
-	step.SqrtPriceNextX96 = GetSqrtRatioAtTick(step.TickNext)
+	step.SqrtPriceNextX96 = p.GetSqrtRatioAtTick(step.TickNext)
 
 	// 确定目标价格
 	targetPrice := step.SqrtPriceNextX96
@@ -138,7 +228,7 @@ func computeSwapStep(state *SwapState, zeroForOne bool, sqrtPriceLimitX96 *big.I
 	}
 
 	// 计算交换步骤
-	state.SqrtPriceX96, step.AmountIn, step.AmountOut, step.FeeAmount = ComputeSwapStep(
+	state.SqrtPriceX96, step.AmountIn, step.AmountOut, step.FeeAmount = p.ComputeSwapStep(
 		state.SqrtPriceX96,
 		targetPrice,
 		state.Liquidity,
@@ -155,13 +245,15 @@ func calculateFeeGrowthDelta(feeAmount, liquidity *big.Int) *big.Int {
 }
 
 // 获取价格对应的tick
-func getTickAtSqrtRatio(sqrtPriceX96 *big.Int) int {
-	basePrice := newBigIntFromString("79228162514264337593543950336")
+func (p *Pool) getTickAtSqrtRatio(sqrtPriceX96 *big.Int) int {
+	// 计算基准价格 (tick=0 时的价格)
+	basePrice := new(big.Int).Lsh(big.NewInt(1), 96)
+
 	if sqrtPriceX96.Cmp(basePrice) == 0 {
 		return 0
 	}
 
-	// 简化计算
+	// 计算价格比率
 	priceFloat := new(big.Float).SetInt(sqrtPriceX96)
 	baseFloat := new(big.Float).SetInt(basePrice)
 
